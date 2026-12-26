@@ -41,30 +41,14 @@ struct SquaredL2Impl<float> {
   static float computeDistance(const float* x, const float* y, const size_t& dimension) {
 #if defined(USE_AVX512)
     if (platformSupportsAvx512()) {
-      if (dimension % 16 == 0) {
-        return util::compute_l2_avx512(x, y, dimension);
-      }
-      if (dimension % 4 == 0) {
-        return util::compute_l2_sse_4aligned(x, y, dimension);
-      } else if (dimension > 16) {
-        return util::compute_l2_sse_residual_16(x, y, dimension);
-      } else if (dimension > 4) {
-        return util::compute_l2_sse_residual_4(x, y, dimension);
-      }
+      return util::compute_l2_avx512(x, y, dimension);
     }
 #endif
 
 #if defined(USE_AVX)
     if (platformSupportsAvx()) {
-      if (dimension % 16 == 0) {
+      if (dimension >= 8) {
         return util::compute_l2_avx2(x, y, dimension);
-      }
-      if (dimension % 4 == 0) {
-        return util::compute_l2_sse_4aligned(x, y, dimension);
-      } else if (dimension > 16) {
-        return util::compute_l2_sse_residual_16(x, y, dimension);
-      } else if (dimension > 4) {
-        return util::compute_l2_sse_residual_4(x, y, dimension);
       }
     }
 #endif
@@ -80,9 +64,8 @@ struct SquaredL2Impl<float> {
     } else if (dimension > 4) {
       return util::compute_l2_sse_residual_4(x, y, dimension);
     }
-#else
-    return default_squared_l2<float>(x, y, dimension);
 #endif
+    return default_squared_l2<float>(x, y, dimension);
   }
 };
 
