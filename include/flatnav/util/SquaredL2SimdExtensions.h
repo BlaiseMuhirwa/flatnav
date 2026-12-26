@@ -9,111 +9,157 @@ static float compute_l2_avx512(const void* x, const void* y, const size_t& dimen
   const float* pointer_x = static_cast<const float*>(x);
   const float* pointer_y = static_cast<const float*>(y);
 
-  // Align to 16-floats boundary
-  const float* end_x = pointer_x + (dimension >> 4 << 4);
-  simd16float32 difference, v1, v2;
+  __m512 sum0 = _mm512_setzero_ps();
+  __m512 sum1 = _mm512_setzero_ps();
+  __m512 sum2 = _mm512_setzero_ps();
+  __m512 sum3 = _mm512_setzero_ps();
 
-  simd16float32 sum(0.0f);
-
-  while (pointer_x != end_x) {
-    v1.loadu(pointer_x);
-    v2.loadu(pointer_y);
-    difference = v1 - v2;
-    sum += difference * difference;
-    pointer_x += 16;
-    pointer_y += 16;
+  size_t i = 0;
+  for (; i + 64 <= dimension; i += 64) {
+    __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(pointer_x + i), _mm512_loadu_ps(pointer_y + i));
+    __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(pointer_x + i + 16), _mm512_loadu_ps(pointer_y + i + 16));
+    __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(pointer_x + i + 32), _mm512_loadu_ps(pointer_y + i + 32));
+    __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(pointer_x + i + 48), _mm512_loadu_ps(pointer_y + i + 48));
+    sum0 = _mm512_fmadd_ps(d0, d0, sum0);
+    sum1 = _mm512_fmadd_ps(d1, d1, sum1);
+    sum2 = _mm512_fmadd_ps(d2, d2, sum2);
+    sum3 = _mm512_fmadd_ps(d3, d3, sum3);
   }
-  return sum.reduce_add();
+  sum0 = _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3));
+
+  for (; i + 16 <= dimension; i += 16) {
+    __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(pointer_x + i), _mm512_loadu_ps(pointer_y + i));
+    sum0 = _mm512_fmadd_ps(diff, diff, sum0);
+  }
+
+  if (i < dimension) {
+    __mmask16 mask = static_cast<__mmask16>((1u << (dimension - i)) - 1u);
+    __m512 vx = _mm512_maskz_loadu_ps(mask, pointer_x + i);
+    __m512 vy = _mm512_maskz_loadu_ps(mask, pointer_y + i);
+    __m512 diff = _mm512_sub_ps(vx, vy);
+    sum0 = _mm512_fmadd_ps(diff, diff, sum0);
+  }
+
+  return _mm512_reduce_add_ps(sum0);
+}
+
+static inline __m512i madd_acc_epi16_avx512(__m512i acc, __m512i a, __m512i b) {
+#if defined(USE_AVX512VNNI)
+  return _mm512_dpwssd_epi32(acc, a, b);
+#else
+  return _mm512_add_epi32(acc, _mm512_madd_epi16(a, b));
+#endif
 }
 
 // Computes the squared L2 distance between two uint8 vectors using AVX512BW.
-//
-// Strategy: load 32 uint8 values (256 bits) per iteration and zero-extend
-// to 32 int16 values in a 512-bit register via _mm512_cvtepu8_epi16
-// (AVX512BW). After zero-extending both vectors, we subtract in int16
-// and use _mm512_madd_epi16(diff, diff) to square-and-accumulate into int32.
-//
-// Handles arbitrary dimensions via a scalar tail loop.
 static float compute_l2_avx512_uint8(const void* x, const void* y, const size_t& dimension) {
   const uint8_t* pointer_x = static_cast<const uint8_t*>(x);
   const uint8_t* pointer_y = static_cast<const uint8_t*>(y);
 
-  __m512i sum = _mm512_setzero_si512();
-  size_t aligned_dimension = dimension & ~0x1F;  // round down to multiple of 32
+  __m512i sum0 = _mm512_setzero_si512();
+  __m512i sum1 = _mm512_setzero_si512();
   size_t i = 0;
 
-  for (; i < aligned_dimension; i += 32) {
-    // Load 32 uint8 values and zero-extend to 32 int16 values
-    __m512i a_i16 = _mm512_cvtepu8_epi16(
+  for (; i + 64 <= dimension; i += 64) {
+    __m512i a0 = _mm512_cvtepu8_epi16(
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i)));
-    __m512i b_i16 = _mm512_cvtepu8_epi16(
+    __m512i b0 = _mm512_cvtepu8_epi16(
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i)));
+    __m512i a1 = _mm512_cvtepu8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i + 32)));
+    __m512i b1 = _mm512_cvtepu8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i + 32)));
 
-    __m512i diff = _mm512_sub_epi16(a_i16, b_i16);
-    sum = _mm512_add_epi32(sum, _mm512_madd_epi16(diff, diff));
+    __m512i d0 = _mm512_sub_epi16(a0, b0);
+    __m512i d1 = _mm512_sub_epi16(a1, b1);
+    sum0 = madd_acc_epi16_avx512(sum0, d0, d0);
+    sum1 = madd_acc_epi16_avx512(sum1, d1, d1);
+  }
+  sum0 = _mm512_add_epi32(sum0, sum1);
+
+  if (i + 32 <= dimension) {
+    __m512i a = _mm512_cvtepu8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i)));
+    __m512i b = _mm512_cvtepu8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i)));
+    __m512i diff = _mm512_sub_epi16(a, b);
+    sum0 = madd_acc_epi16_avx512(sum0, diff, diff);
+    i += 32;
   }
 
-  // Scalar tail for remaining elements
   int32_t partial_sum = 0;
+#if defined(__AVX512VL__) && defined(USE_AVX512BW)
+  if (i < dimension) {
+    __mmask32 mask = static_cast<__mmask32>((1ull << (dimension - i)) - 1ull);
+    __m512i a = _mm512_cvtepu8_epi16(_mm256_maskz_loadu_epi8(mask, pointer_x + i));
+    __m512i b = _mm512_cvtepu8_epi16(_mm256_maskz_loadu_epi8(mask, pointer_y + i));
+    __m512i diff = _mm512_sub_epi16(a, b);
+    sum0 = madd_acc_epi16_avx512(sum0, diff, diff);
+  }
+#else
   for (; i < dimension; i++) {
     int diff = static_cast<int>(pointer_x[i]) - static_cast<int>(pointer_y[i]);
     partial_sum += diff * diff;
   }
+#endif
 
-  int32_t total = _mm512_reduce_add_epi32(sum);
+  int32_t total = _mm512_reduce_add_epi32(sum0);
   return static_cast<float>(total + partial_sum);
 }
 
 // Computes the squared L2 distance between two int8 vectors using AVX512BW.
-//
-// Strategy: load 32 int8 values (256 bits) per iteration and sign-extend the
-// entire chunk to 32 int16 values in a 512-bit register via
-// _mm512_cvtepi8_epi16 (AVX512BW). This is simpler than loading a full 64-byte
-// register and splitting it — we avoid the extract/cast dance and the 512-bit
-// int8 subtract entirely.
-//
-// After sign-extending both vectors, we subtract in int16 and use
-// _mm512_madd_epi16(diff, diff) to square adjacent pairs and accumulate into
-// int32. This produces 16 int32 lanes per iteration.
-//
-// Note: on VNNI-capable CPUs, _mm512_dpwssd_epi32 could fuse the madd+add
-// into one instruction. We use the equivalent madd+add sequence which works
-// on all AVX512 hardware, not just VNNI-capable CPUs.
-//
-// Handles arbitrary dimensions via a scalar tail loop.
 static float compute_l2_avx512_int8(const void* x, const void* y, const size_t& dimension) {
   const int8_t* pointer_x = static_cast<const int8_t*>(x);
   const int8_t* pointer_y = static_cast<const int8_t*>(y);
 
-  __m512i sum = _mm512_setzero_si512();
-  size_t aligned_dimension = dimension & ~0x1F;  // round down to multiple of 32
+  __m512i sum0 = _mm512_setzero_si512();
+  __m512i sum1 = _mm512_setzero_si512();
   size_t i = 0;
 
-  for (; i < aligned_dimension; i += 32) {
-    // Load 32 int8 values (256 bits) and sign-extend to 32 int16 values (512 bits)
-    __m512i a_i16 = _mm512_cvtepi8_epi16(
+  for (; i + 64 <= dimension; i += 64) {
+    __m512i a0 = _mm512_cvtepi8_epi16(
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i)));
-    __m512i b_i16 = _mm512_cvtepi8_epi16(
+    __m512i b0 = _mm512_cvtepi8_epi16(
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i)));
+    __m512i a1 = _mm512_cvtepi8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i + 32)));
+    __m512i b1 = _mm512_cvtepi8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i + 32)));
 
-    // Subtract in int16 (no overflow: int16 range [-32768, 32767] handles
-    // max diff of 255 from int8 subtraction)
-    __m512i diff = _mm512_sub_epi16(a_i16, b_i16);
+    __m512i d0 = _mm512_sub_epi16(a0, b0);
+    __m512i d1 = _mm512_sub_epi16(a1, b1);
+    sum0 = madd_acc_epi16_avx512(sum0, d0, d0);
+    sum1 = madd_acc_epi16_avx512(sum1, d1, d1);
+  }
+  sum0 = _mm512_add_epi32(sum0, sum1);
 
-    // Square and accumulate: madd multiplies adjacent int16 pairs and sums
-    // them into int32: (d[0]^2 + d[1]^2, d[2]^2 + d[3]^2, ...)
-    sum = _mm512_add_epi32(sum, _mm512_madd_epi16(diff, diff));
+  if (i + 32 <= dimension) {
+    __m512i a = _mm512_cvtepi8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i)));
+    __m512i b = _mm512_cvtepi8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i)));
+    __m512i diff = _mm512_sub_epi16(a, b);
+    sum0 = madd_acc_epi16_avx512(sum0, diff, diff);
+    i += 32;
   }
 
-  // Scalar tail for remaining elements
   int32_t partial_sum = 0;
+#if defined(__AVX512VL__) && defined(USE_AVX512BW)
+  if (i < dimension) {
+    __mmask32 mask = static_cast<__mmask32>((1ull << (dimension - i)) - 1ull);
+    __m512i a = _mm512_cvtepi8_epi16(_mm256_maskz_loadu_epi8(mask, pointer_x + i));
+    __m512i b = _mm512_cvtepi8_epi16(_mm256_maskz_loadu_epi8(mask, pointer_y + i));
+    __m512i diff = _mm512_sub_epi16(a, b);
+    sum0 = madd_acc_epi16_avx512(sum0, diff, diff);
+  }
+#else
   for (; i < dimension; i++) {
     int diff = pointer_x[i] - pointer_y[i];
     partial_sum += diff * diff;
   }
+#endif
 
-  // Horizontal reduction of all 16 int32 lanes to a single scalar
-  int32_t total = _mm512_reduce_add_epi32(sum);
+  int32_t total = _mm512_reduce_add_epi32(sum0);
   return static_cast<float>(total + partial_sum);
 }
 
@@ -121,153 +167,191 @@ static float compute_l2_avx512_int8(const void* x, const void* y, const size_t& 
 
 #if defined(USE_AVX)
 
+static inline float hsum256_ps_l2(__m256 v) {
+  __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+  s = _mm_add_ps(s, _mm_shuffle_ps(s, s, _MM_SHUFFLE(2, 3, 0, 1)));
+  s = _mm_add_ss(s, _mm_movehl_ps(s, s));
+  return _mm_cvtss_f32(s);
+}
+
+static inline int32_t hsum256_epi32_l2(__m256i v) {
+  __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+  return _mm_cvtsi128_si32(s);
+}
+
+static inline __m256 fmadd_ps_avx(__m256 a, __m256 b, __m256 c) {
+#if defined(__FMA__)
+  return _mm256_fmadd_ps(a, b, c);
+#else
+  return _mm256_add_ps(_mm256_mul_ps(a, b), c);
+#endif
+}
+
 static float compute_l2_avx2(const void* x, const void* y, const size_t& dimension) {
   const float* pointer_x = static_cast<const float*>(x);
   const float* pointer_y = static_cast<const float*>(y);
 
-  const float* end_x = pointer_x + (dimension & ~7);
-  simd8float32 difference, v1, v2;
-  simd8float32 sum(0.0f);
+  __m256 sum0 = _mm256_setzero_ps();
+  __m256 sum1 = _mm256_setzero_ps();
+  __m256 sum2 = _mm256_setzero_ps();
+  __m256 sum3 = _mm256_setzero_ps();
 
-  while (pointer_x != end_x) {
-    v1.loadu(pointer_x);
-    v2.loadu(pointer_y);
-    difference = v1 - v2;
-    sum += difference * difference;
+  size_t i = 0;
+  for (; i + 32 <= dimension; i += 32) {
+    __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(pointer_x + i), _mm256_loadu_ps(pointer_y + i));
+    __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(pointer_x + i + 8), _mm256_loadu_ps(pointer_y + i + 8));
+    __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(pointer_x + i + 16), _mm256_loadu_ps(pointer_y + i + 16));
+    __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(pointer_x + i + 24), _mm256_loadu_ps(pointer_y + i + 24));
+    sum0 = fmadd_ps_avx(d0, d0, sum0);
+    sum1 = fmadd_ps_avx(d1, d1, sum1);
+    sum2 = fmadd_ps_avx(d2, d2, sum2);
+    sum3 = fmadd_ps_avx(d3, d3, sum3);
+  }
+  sum0 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
 
-    pointer_x += 8;
-    pointer_y += 8;
-
-    v1.loadu(pointer_x);
-    v2.loadu(pointer_y);
-    difference = v1 - v2;
-    sum += difference * difference;
-
-    pointer_x += 8;
-    pointer_y += 8;
+  for (; i + 8 <= dimension; i += 8) {
+    __m256 diff = _mm256_sub_ps(_mm256_loadu_ps(pointer_x + i), _mm256_loadu_ps(pointer_y + i));
+    sum0 = fmadd_ps_avx(diff, diff, sum0);
   }
 
-  float result[8];
-  sum.storeu(result);
-  return result[0] + result[1] + result[2] + result[3] + result[4] + result[5] + result[6] + result[7];
+  float total = hsum256_ps_l2(sum0);
+  for (; i < dimension; ++i) {
+    float diff = pointer_x[i] - pointer_y[i];
+    total += diff * diff;
+  }
+  return total;
 }
 
 // Computes the squared L2 distance between two int8 vectors using AVX2.
-//
-// Strategy: load 32 int8 values per iteration, split each 256-bit register
-// into two 128-bit halves, and sign-extend each half from 16 x int8 to
-// 16 x int16 in a 256-bit register using _mm256_cvtepi8_epi16 (AVX2). We
-// then subtract in int16 and use _mm256_madd_epi16(diff, diff) to square
-// adjacent pairs and accumulate into int32.
-//
-// Why sign-extend first, then subtract (instead of _mm256_sub_epi8 then split)?
-// _mm256_sub_epi8 wraps around when the true difference exceeds int8 range
-// (e.g., 127 - (-128) = 255 wraps to -1). Extending to int16 first avoids
-// this overflow entirely.
-//
-// Two separate int32 accumulators (low/high) are maintained to exploit
-// instruction-level parallelism — the CPU can execute independent add chains
-// in parallel.
-//
-// Handles arbitrary dimensions via a scalar tail loop.
 static float compute_l2_avx2_int8(const void* x, const void* y, const size_t& dimension) {
   const int8_t* pointer_x = static_cast<const int8_t*>(x);
   const int8_t* pointer_y = static_cast<const int8_t*>(y);
 
-  __m256i sum_lo = _mm256_setzero_si256();
-  __m256i sum_hi = _mm256_setzero_si256();
-  size_t aligned_dimension = dimension & ~0x1F;  // round down to multiple of 32
+  __m256i sum0 = _mm256_setzero_si256();
+  __m256i sum1 = _mm256_setzero_si256();
+  __m256i sum2 = _mm256_setzero_si256();
+  __m256i sum3 = _mm256_setzero_si256();
   size_t i = 0;
 
-  for (; i < aligned_dimension; i += 32) {
+  for (; i + 64 <= dimension; i += 64) {
+    __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i));
+    __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i));
+    __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i + 32));
+    __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i + 32));
+
+    __m256i d0 = _mm256_sub_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(a0)),
+                                  _mm256_cvtepi8_epi16(_mm256_castsi256_si128(b0)));
+    __m256i d1 = _mm256_sub_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(a0, 1)),
+                                  _mm256_cvtepi8_epi16(_mm256_extracti128_si256(b0, 1)));
+    __m256i d2 = _mm256_sub_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(a1)),
+                                  _mm256_cvtepi8_epi16(_mm256_castsi256_si128(b1)));
+    __m256i d3 = _mm256_sub_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(a1, 1)),
+                                  _mm256_cvtepi8_epi16(_mm256_extracti128_si256(b1, 1)));
+
+    sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(d0, d0));
+    sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(d1, d1));
+    sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(d2, d2));
+    sum3 = _mm256_add_epi32(sum3, _mm256_madd_epi16(d3, d3));
+  }
+  __m256i sum_lo = _mm256_add_epi32(sum0, sum2);
+  __m256i sum_hi = _mm256_add_epi32(sum1, sum3);
+
+  if (i + 32 <= dimension) {
     __m256i a_i8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i));
     __m256i b_i8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i));
 
-    // Sign-extend low 16 bytes (128 bits) to 16 x int16 (256 bits)
-    __m256i a_i16_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(a_i8));
-    __m256i b_i16_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(b_i8));
-
-    // Sign-extend high 16 bytes to 16 x int16
-    __m256i a_i16_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(a_i8, 1));
-    __m256i b_i16_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(b_i8, 1));
-
-    // Subtract in int16, then square-and-accumulate into int32
-    __m256i diff_lo = _mm256_sub_epi16(a_i16_lo, b_i16_lo);
-    __m256i diff_hi = _mm256_sub_epi16(a_i16_hi, b_i16_hi);
+    __m256i diff_lo = _mm256_sub_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(a_i8)),
+                                       _mm256_cvtepi8_epi16(_mm256_castsi256_si128(b_i8)));
+    __m256i diff_hi = _mm256_sub_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(a_i8, 1)),
+                                       _mm256_cvtepi8_epi16(_mm256_extracti128_si256(b_i8, 1)));
 
     sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(diff_lo, diff_lo));
     sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(diff_hi, diff_hi));
+    i += 32;
   }
 
-  // Scalar tail for remaining elements
+  if (i + 16 <= dimension) {
+    __m128i a_i8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pointer_x + i));
+    __m128i b_i8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pointer_y + i));
+    __m256i diff = _mm256_sub_epi16(_mm256_cvtepi8_epi16(a_i8), _mm256_cvtepi8_epi16(b_i8));
+    sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(diff, diff));
+    i += 16;
+  }
+
   int32_t partial_sum = 0;
   for (; i < dimension; i++) {
     int diff = pointer_x[i] - pointer_y[i];
     partial_sum += diff * diff;
   }
 
-  // Merge the two accumulators and horizontally reduce
-  __m256i combined = _mm256_add_epi32(sum_lo, sum_hi);
-  __m128i sum128 = _mm_add_epi32(_mm256_castsi256_si128(combined),
-                                  _mm256_extracti128_si256(combined, 1));
-  sum128 = _mm_hadd_epi32(sum128, sum128);
-  sum128 = _mm_hadd_epi32(sum128, sum128);
-  return static_cast<float>(_mm_cvtsi128_si32(sum128) + partial_sum);
+  return static_cast<float>(hsum256_epi32_l2(_mm256_add_epi32(sum_lo, sum_hi)) + partial_sum);
 }
 
 // Computes the squared L2 distance between two uint8 vectors using AVX2.
-//
-// Strategy: load 32 uint8 values per iteration, split each 256-bit register
-// into two 128-bit halves, and zero-extend each half from 16 x uint8 to
-// 16 x int16 in a 256-bit register using _mm256_cvtepu8_epi16 (AVX2).
-// After zero-extending both vectors, we subtract in int16 and use
-// _mm256_madd_epi16(diff, diff) to square-and-accumulate into int32.
-//
-// Two separate int32 accumulators (low/high) exploit instruction-level
-// parallelism. Handles arbitrary dimensions via a scalar tail loop.
 static float compute_l2_avx2_uint8(const void* x, const void* y, const size_t& dimension) {
   const uint8_t* pointer_x = static_cast<const uint8_t*>(x);
   const uint8_t* pointer_y = static_cast<const uint8_t*>(y);
 
-  __m256i sum_lo = _mm256_setzero_si256();
-  __m256i sum_hi = _mm256_setzero_si256();
-  size_t aligned_dimension = dimension & ~0x1F;  // round down to multiple of 32
+  __m256i sum0 = _mm256_setzero_si256();
+  __m256i sum1 = _mm256_setzero_si256();
+  __m256i sum2 = _mm256_setzero_si256();
+  __m256i sum3 = _mm256_setzero_si256();
   size_t i = 0;
 
-  for (; i < aligned_dimension; i += 32) {
+  for (; i + 64 <= dimension; i += 64) {
+    __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i));
+    __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i));
+    __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i + 32));
+    __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i + 32));
+
+    __m256i d0 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(a0)),
+                                  _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b0)));
+    __m256i d1 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(a0, 1)),
+                                  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(b0, 1)));
+    __m256i d2 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(a1)),
+                                  _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b1)));
+    __m256i d3 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(a1, 1)),
+                                  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(b1, 1)));
+
+    sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(d0, d0));
+    sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(d1, d1));
+    sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(d2, d2));
+    sum3 = _mm256_add_epi32(sum3, _mm256_madd_epi16(d3, d3));
+  }
+  __m256i sum_lo = _mm256_add_epi32(sum0, sum2);
+  __m256i sum_hi = _mm256_add_epi32(sum1, sum3);
+
+  if (i + 32 <= dimension) {
     __m256i a_u8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_x + i));
     __m256i b_u8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pointer_y + i));
 
-    // Zero-extend low 16 bytes to 16 x int16
-    __m256i a_i16_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(a_u8));
-    __m256i b_i16_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b_u8));
-
-    // Zero-extend high 16 bytes to 16 x int16
-    __m256i a_i16_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(a_u8, 1));
-    __m256i b_i16_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(b_u8, 1));
-
-    // Subtract in int16, then square-and-accumulate into int32
-    __m256i diff_lo = _mm256_sub_epi16(a_i16_lo, b_i16_lo);
-    __m256i diff_hi = _mm256_sub_epi16(a_i16_hi, b_i16_hi);
+    __m256i diff_lo = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(a_u8)),
+                                       _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b_u8)));
+    __m256i diff_hi = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(a_u8, 1)),
+                                       _mm256_cvtepu8_epi16(_mm256_extracti128_si256(b_u8, 1)));
 
     sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(diff_lo, diff_lo));
     sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(diff_hi, diff_hi));
+    i += 32;
   }
 
-  // Scalar tail for remaining elements
+  if (i + 16 <= dimension) {
+    __m128i a_u8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pointer_x + i));
+    __m128i b_u8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pointer_y + i));
+    __m256i diff = _mm256_sub_epi16(_mm256_cvtepu8_epi16(a_u8), _mm256_cvtepu8_epi16(b_u8));
+    sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(diff, diff));
+    i += 16;
+  }
+
   int32_t partial_sum = 0;
   for (; i < dimension; i++) {
     int diff = static_cast<int>(pointer_x[i]) - static_cast<int>(pointer_y[i]);
     partial_sum += diff * diff;
   }
 
-  // Merge the two accumulators and horizontally reduce
-  __m256i combined = _mm256_add_epi32(sum_lo, sum_hi);
-  __m128i sum128 = _mm_add_epi32(_mm256_castsi256_si128(combined),
-                                  _mm256_extracti128_si256(combined, 1));
-  sum128 = _mm_hadd_epi32(sum128, sum128);
-  sum128 = _mm_hadd_epi32(sum128, sum128);
-  return static_cast<float>(_mm_cvtsi128_si32(sum128) + partial_sum);
+  return static_cast<float>(hsum256_epi32_l2(_mm256_add_epi32(sum_lo, sum_hi)) + partial_sum);
 }
 
 #endif  // USE_AVX
@@ -279,40 +363,28 @@ static float compute_l2_sse(const void* x, const void* y, const size_t& dimensio
   const float* pointer_y = static_cast<const float*>(y);
 
   const float* end_x = pointer_x + (dimension >> 4 << 4);
-  simd4float32 difference, v1, v2;
-  simd4float32 sum(0.0f);
+  __m128 sum0 = _mm_setzero_ps();
+  __m128 sum1 = _mm_setzero_ps();
+  __m128 sum2 = _mm_setzero_ps();
+  __m128 sum3 = _mm_setzero_ps();
 
   while (pointer_x != end_x) {
-    v1.loadu(pointer_x);
-    v2.loadu(pointer_y);
-    difference = v1 - v2;
-    sum += difference * difference;
-    pointer_x += 4;
-    pointer_y += 4;
-
-    v1.loadu(pointer_x);
-    v2.loadu(pointer_y);
-    difference = v1 - v2;
-    sum += difference * difference;
-    pointer_x += 4;
-    pointer_y += 4;
-
-    v1.loadu(pointer_x);
-    v2.loadu(pointer_y);
-    difference = v1 - v2;
-    sum += difference * difference;
-    pointer_x += 4;
-    pointer_y += 4;
-
-    v1.loadu(pointer_x);
-    v2.loadu(pointer_y);
-    difference = v1 - v2;
-    sum += difference * difference;
-    pointer_x += 4;
-    pointer_y += 4;
+    __m128 d0 = _mm_sub_ps(_mm_loadu_ps(pointer_x), _mm_loadu_ps(pointer_y));
+    __m128 d1 = _mm_sub_ps(_mm_loadu_ps(pointer_x + 4), _mm_loadu_ps(pointer_y + 4));
+    __m128 d2 = _mm_sub_ps(_mm_loadu_ps(pointer_x + 8), _mm_loadu_ps(pointer_y + 8));
+    __m128 d3 = _mm_sub_ps(_mm_loadu_ps(pointer_x + 12), _mm_loadu_ps(pointer_y + 12));
+    sum0 = _mm_add_ps(sum0, _mm_mul_ps(d0, d0));
+    sum1 = _mm_add_ps(sum1, _mm_mul_ps(d1, d1));
+    sum2 = _mm_add_ps(sum2, _mm_mul_ps(d2, d2));
+    sum3 = _mm_add_ps(sum3, _mm_mul_ps(d3, d3));
+    pointer_x += 16;
+    pointer_y += 16;
   }
 
-  return sum.reduce_add();
+  __m128 s = _mm_add_ps(_mm_add_ps(sum0, sum1), _mm_add_ps(sum2, sum3));
+  s = _mm_add_ps(s, _mm_shuffle_ps(s, s, _MM_SHUFFLE(2, 3, 0, 1)));
+  s = _mm_add_ss(s, _mm_movehl_ps(s, s));
+  return _mm_cvtss_f32(s);
 }
 
 #if defined(USE_SSE4_1)
